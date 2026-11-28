@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# gh-auto-account: put this first on PATH as `gh`. It runs the real gh as
+# whichever of your logged-in accounts belongs to the current repo, by
+# setting GH_TOKEN for that one command. Your active account never changes.
+#
+# Account choice, first match wins:
+#   1. GH_TOKEN / GITHUB_TOKEN / GH_ENTERPRISE_TOKEN already set: untouched
+#   2. git config ghauto.user               (per repo)
+#   3. git config ghauto.<ssh-alias>.user   (remote uses that ~/.ssh/config Host)
+#   4. git config ghauto.<owner>.user       (user or org that owns the repo)
+#   5. owner is one of your logins
+#   6. cached result of step 7
+#   7. first account that can read the repo (saved to the cache)
+# Nothing matches, or not in a repo: the real gh runs as your active account.
+#
+# GHAUTO_DEBUG=1 prints the choice to stderr. GHAUTO_REAL overrides which gh
+# is run. Cache: ${XDG_CACHE_HOME:-~/.cache}/gh-auto-account
+set -uo pipefail
+
+find_real_gh() {
+  local self dir cand
+  self=$(readlink -f -- "${BASH_SOURCE[0]}")
+  IFS=: read -ra dirs <<<"$PATH"
+  for dir in "${dirs[@]}"; do
+    cand=$dir/gh
+    [[ -x $cand && $(readlink -f -- "$cand") != "$self" ]] && { printf '%s\n' "$cand"; return 0; }
+  done
+  return 1
+}
+
+REAL=${GHAUTO_REAL:-$(find_real_gh)} || { echo "gh-auto-account: no real gh found on PATH" >&2; exit 127; }
+CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/gh-auto-account
+
+run() { exec "$REAL" "$@"; }
+debug() { [[ -n ${GHAUTO_DEBUG:-} ]] && echo "gh-auto-account: $*" >&2; return 0; }
+
+[[ -n ${GH_TOKEN:-}${GITHUB_TOKEN:-}${GH_ENTERPRISE_TOKEN:-} || $# -eq 0 || $1 == auth ]] && run "$@"
+
+# Logins stored for HOST in gh's hosts.yml, in file order.
+accounts_for() {
+  awk -v host="$1:" '
+    /^[^ ]/ { inhost = ($1 == host); inusers = 0; next }
+    inhost && /^    users:/ { inusers = 1; next }
+    inhost && inusers && /^        [^ ]/ { sub(/:.*/, ""); gsub(/ /, ""); print; next }
+    inhost && /^    [^ ]/ { inusers = 0 }
+  ' "${GH_CONFIG_DIR:-$HOME/.config/gh}/hosts.yml" 2>/dev/null
+}
+
+token_for() { "$REAL" auth token --hostname "$1" --user "$2" 2>/dev/null; }
+
+# --- Which repo? -R/--repo wins, else the origin remote. ---
+repo_arg=
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+  case ${args[i]} in
+    -R | --repo) repo_arg=${args[i + 1]:-} ;;
+    --repo=*) repo_arg=${args[i]#--repo=} ;;
+    -R?*) repo_arg=${args[i]#-R} ;;
+  esac
+done
+
+alias_host=
+if [[ -n $repo_arg ]]; then
+  repo_arg=${repo_arg#https://}
+  IFS=/ read -ra parts <<<"$repo_arg"
+  case ${#parts[@]} in
+    2) host=${GH_HOST:-github.com} owner=${parts[0]} name=${parts[1]} ;;
+    3) host=${parts[0]} owner=${parts[1]} name=${parts[2]} ;;
+    *) run "$@" ;;
+  esac
+else
+  url=$(git remote get-url origin 2>/dev/null) || run "$@"
+  if [[ $url =~ ^[a-z+]+://([^@/]+@)?([^/:]+)(:[0-9]+)?/([^/]+)/([^/]+)$ ]]; then
+    host=${BASH_REMATCH[2]} owner=${BASH_REMATCH[4]} name=${BASH_REMATCH[5]}
+  elif [[ $url =~ ^([^@/]+@)?([^/:]+):/?([^/]+)/([^/]+)$ ]]; then
+    host=${BASH_REMATCH[2]} owner=${BASH_REMATCH[3]} name=${BASH_REMATCH[4]}
+  else
+    run "$@"
+  fi
+  # An ~/.ssh/config Host alias: resolve it to the real hostname.
+  if [[ ! $url =~ ^https?:// ]]; then
+    real_host=$(ssh -G "$host" 2>/dev/null | awk '$1 == "hostname" { print $2; exit }')
+    if [[ -n $real_host && $real_host != "$host" ]]; then
+      alias_host=$host host=$real_host
+    fi
+  fi
+fi
+name=${name%.git}
+slug=$owner/$name
+
+# --- Which account? ---
+user='' why=''
+# The per-repo setting describes the current checkout, so -R skips it.
+if [[ -z $repo_arg ]]; then
+  user=$(git config --get ghauto.user 2>/dev/null) && why="git config ghauto.user"
+fi
+if [[ -z $user && -n $alias_host ]]; then
+  user=$(git config --get "ghauto.$alias_host.user" 2>/dev/null) && why="ssh alias $alias_host"
+fi
+if [[ -z $user ]]; then
+  user=$(git config --get "ghauto.$owner.user" 2>/dev/null) && why="owner $owner"
+fi
+
+mapfile -t accounts < <(accounts_for "$host")
+if [[ -z $user ]]; then
+  for a in "${accounts[@]}"; do
+    [[ ${a,,} == "${owner,,}" ]] && { user=$a why="owner is a login"; break; }
+  done
+fi
+cache_file=$CACHE/$host/$slug
+if [[ -z $user && -f $cache_file ]]; then
+  user=$(<"$cache_file") why="cache"
+fi
+if [[ -z $user && ${#accounts[@]} -gt 1 ]]; then
+  for a in "${accounts[@]}"; do
+    tok=$(token_for "$host" "$a") || continue
+    if GH_TOKEN=$tok GH_ENTERPRISE_TOKEN=$tok "$REAL" api --hostname "$host" "repos/$slug" --silent 2>/dev/null; then
+      user=$a why="can read $slug"
+      mkdir -p "${cache_file%/*}" && printf '%s\n' "$a" >"$cache_file"
+      break
+    fi
+  done
+fi
+
+if [[ -z $user ]]; then
+  debug "$host/$slug: no match, using active account"
+  run "$@"
+fi
+if ! tok=$(token_for "$host" "$user"); then
+  debug "$host/$slug: $user is not logged in on $host, using active account"
+  run "$@"
+fi
+debug "$host/$slug -> $user ($why)"
+# gh reads GH_TOKEN for github.com and *.ghe.com, GH_ENTERPRISE_TOKEN otherwise.
+if [[ $host == github.com || $host == *.ghe.com ]]; then
+  export GH_TOKEN=$tok
+else
+  export GH_ENTERPRISE_TOKEN=$tok
+fi
+run "$@"
